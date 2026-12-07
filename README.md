@@ -68,13 +68,29 @@ So the failure is one-sided: **the older Mac sometimes doesn't receive (or doesn
 
 Why does turning the mouse off and on "fix" it? Reconnecting the mouse causes fresh activity on the Mac Studio, which sends new adverts, and the MacBook puts it back on the *Nearby* list.
 
+### It can happen on either side
+
+A few weeks later the same setup failed the other way round. This time it was the **Mac Studio** that dropped the **MacBook** from *its* *Nearby* list, sometimes for more than ten minutes. On the MacBook it showed up differently: the MacBook kept the Mac Studio on its own list, and its session ended with a different reason, **exactly 60 seconds** after the Mac Studio gave up:
+
+```
+Mac Studio                                         MacBook
+16:00:34  PROX  Nearby: [PHONE]          ← drops the MacBook
+16:00:34  CONN  Disconnected (…UpdateConfiguredDevices)
+                                                   16:01:34  CONN  Disconnected (…PeerCoordinatorDeactivated)
+16:02:54  PROX  Nearby: [MACBOOK, PHONE] ← back    16:02:55  CONN  Connected
+```
+
+So each Mac runs its own proximity check on the other, and **either one giving up ends the session for both**. `PeerCoordinatorDeactivated` on one Mac is the delayed echo of the other Mac's proximity check failing.
+
 ## What UC Keepalive does
 
-You can't send Apple's private proximity adverts yourself, and macOS doesn't let third-party apps create them. So UC Keepalive works on the **receiving** side, on the Mac that keeps losing the connection:
+You can't send Apple's private proximity adverts yourself, and macOS doesn't let third-party apps create them. So UC Keepalive works on the **receiving** side. Since either Mac can be the one that stops hearing the other, **run it on both Macs**:
 
 1. **Keeps Bluetooth listening all the time.** It runs a continuous BLE scan with duplicate reporting on (`CBCentralManager` with `AllowDuplicates`). As long as any app asks for that, the radio stays in high-duty scanning, so the other Mac's "still here" adverts are much more likely to arrive before the 120-second deadline. The scan results themselves are ignored.
-2. **Watches Universal Control's own log** (`log stream` on `UniversalControl`, categories `PROX` and `CONN`). It learns the other Mac's Universal Control ID from the first connection, then records every time that Mac drops off the *Nearby* list and how long it took to come back. That tells you whether it's helping.
-3. **Optional automatic recovery.** With **Auto-restart on Drop** turned on, if the other Mac is still missing 3 seconds after a drop, it restarts the `UniversalControl` process. macOS relaunches it at once, and it re-discovers the other Mac from scratch. That's the software version of the "turn the mouse off and on" trick.
+2. **Watches Universal Control's own log** (`log stream` on `UniversalControl`, categories `PROX` and `CONN`). It learns the other Mac's Universal Control ID from the first connection. It then counts the other Mac as working only while it is on the *Nearby* list **and** the session is connected, so it catches both kinds of failure the moment they start, with the reason (`not nearby`, or `session ended (PeerCoordinatorDeactivated)` and so on), and records how long each outage lasted. At launch it reads the last ten minutes of the log, so an outage that was already under way is noticed too.
+3. **Optional automatic recovery.** With **Auto-restart on Drop** turned on, it restarts Universal Control 3 seconds after an outage starts, then again after 30 s, 60 s, 2 min and so on (at most every 5 minutes) while the outage lasts. This only helps when the Mac running it is the stuck side, which is why it's **off by default**.
+
+> **Restarting Universal Control properly.** It runs as the launchd agent `com.apple.ensemble` with `EnableTransactions`, so a plain `killall UniversalControl` (SIGTERM) runs its exit handler but the process **doesn't quit**. UC Keepalive asks launchd to restart it and, since launchd doesn't allow that for Apple's system jobs, falls back to `SIGKILL`, after which launchd relaunches it on demand. The log records the old and new process IDs, so you can see that the restart really happened.
 
 It needs no special privileges: no root, no helper tools, no network access. Only Bluetooth permission.
 
@@ -86,26 +102,27 @@ It needs no special privileges: no root, no helper tools, no network access. Onl
 
 The app is signed with a Developer ID and **notarized by Apple**, so it opens without Gatekeeper warnings.
 
-Install it on the Mac that **loses** control, the one that receives the keyboard and mouse through Universal Control. Installing it on both doesn't hurt.
+Install it on **both** Macs. Each one keeps its own Bluetooth listening and shows its own view of the connection.
 
 ## Use
 
 An antenna icon appears in the menu bar:
 
-- **Normal colour:** the other Mac is on the *Nearby* list.
-- **Orange:** the other Mac has dropped off it.
-- **A number next to it:** drops since launch.
+- **Normal colour:** the other Mac is nearby and the Universal Control session is connected.
+- **Orange:** the connection is lost. Hover over the icon, or open the menu, to see why.
+- **A number next to it:** outages since launch.
 
 Click it for:
 
 | Item | What it does |
 |---|---|
-| Status / Drops / Restarts | Live state and counters |
+| Status / Drops / Restarts | Live state, the reason for an outage, and counters |
 | **Open Log** | Opens `~/Library/Logs/uc-keepalive.log` in Console |
-| **Restart Universal Control Now** | Restarts the `UniversalControl` process once |
-| **Auto-restart on Drop** | Restarts Universal Control automatically when the other Mac stays missing for 3 s |
+| **Restart Universal Control Now** | Really restarts the `UniversalControl` process once |
+| **Auto-restart on Drop** | Restarts Universal Control automatically during an outage, backing off up to every 5 min (off by default) |
 | **Open at Login** | Starts UC Keepalive automatically after every restart (on by default) |
 | **Reset Drop Count** | Zeroes the counters |
+| **About UC Keepalive** | Version and credits |
 | **Quit UC Keepalive** | Stops it |
 
 Example log:
@@ -115,8 +132,10 @@ Example log:
 [2026-11-27 10:20:28] Watching for the first Universal Control connection (auto-restart off)
 [2026-11-27 10:20:30] Bluetooth scan running
 [2026-11-27 10:21:02] Other Mac detected: 1A2B3C4D
-[2026-11-27 10:43:31] ⚠️  1A2B3C4D dropped off the Nearby list (drop #1)
+[2026-11-27 10:43:31] ⚠️  1A2B3C4D lost: not nearby (drop #1)
 [2026-11-27 10:43:34] ✅ 1A2B3C4D back after 2.6s  (drops: 1, restarts: 0)
+[2026-12-07 15:39:52] ⚠️  1A2B3C4D lost: session ended (PeerCoordinatorDeactivated) (drop #2)
+[2026-12-07 15:45:54] ✅ 1A2B3C4D back after 362.0s  (drops: 2, restarts: 0)
 ```
 
 ### Advanced: pin the other Mac
@@ -135,11 +154,13 @@ defaults delete local.uc-keepalive peer
 
 ## Diagnose it yourself (no app needed)
 
-Run this on each Mac and compare. If one Mac's list keeps losing the other one about every 120 seconds, you have this problem:
+Run this on **each** Mac and compare. If one Mac's *Nearby* list keeps losing the other Mac (often about every 120 seconds), or sessions end with `PeerCoordinatorDeactivated`, you have this problem:
 
 ```bash
-/usr/bin/log show --last 1h --style compact --predicate 'process == "UniversalControl" AND category == "PROX"' | grep Nearby
+/usr/bin/log show --last 1h --style compact --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN"}' | grep -E "Nearby|IDS [0-9A-F]{8}: (Connected|Disconnected)"
 ```
+
+The Mac whose *Nearby* list drops the other one is the side that stopped hearing it.
 
 > In zsh, plain `log` is a shell built-in, so type the full `/usr/bin/log`.
 
@@ -159,7 +180,16 @@ Requires Xcode (or the Command Line Tools) on macOS 13 or later.
 ./build.sh install    # also installs into ~/Applications and launches it
 ```
 
-The whole app is a single file, [`main.swift`](main.swift), about 260 lines.
+The whole app is a single file, [`main.swift`](main.swift).
+
+To check the detection against a real log without restarting anything, save a log and replay it:
+
+```bash
+/usr/bin/log show --last 10h --style compact --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN"}' > uc.log
+"build/UC Keepalive.app/Contents/MacOS/uc-keepalive" --replay uc.log
+```
+
+It prints every outage it would have reported, with its start time and reason.
 
 ## Caveats
 

@@ -2,10 +2,16 @@
 //
 //  1. Keeps the Bluetooth radio in continuous scanning (with duplicates), so this Mac
 //     hears the other Mac's "still here" adverts more reliably.
-//  2. Watches Universal Control's proximity log and records every time the peer Mac
-//     drops off the "Nearby" list. Optionally restarts Universal Control after a drop.
+//  2. Watches Universal Control's log and records every time the other Mac is lost:
+//     it drops off the "Nearby" list, or the session ends while it's still nearby.
+//     Optionally restarts Universal Control until it's back.
 //
-// Lives in the menu bar. The antenna turns orange while the peer is missing, and the
+// Test the detection against a saved log (nothing is restarted):
+//   /usr/bin/log show --last 10h --style compact \
+//     --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN"}' > uc.log
+//   "UC Keepalive.app/Contents/MacOS/uc-keepalive" --replay uc.log
+//
+// Lives in the menu bar. The antenna turns orange while the other Mac is lost, and the
 // drop count shows next to it. Click it for Open Log, Restart Universal
 // Control Now, Auto-restart on Drop, Open at Login, Reset Drop Count, About and Quit.
 
@@ -29,8 +35,11 @@ let timeFormat: DateFormatter = {
     return f
 }()
 
+var replayMode = false
+
 func say(_ message: String) {
     let line = "[\(timeFormat.string(from: Date()))] \(message)\n"
+    if replayMode { print(message); return }
     if let handle = try? FileHandle(forWritingTo: logURL) {
         handle.seekToEndOfFile()
         handle.write(Data(line.utf8))
@@ -66,22 +75,70 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     }
 }
 
-// MARK: - Proximity watchdog
+// MARK: - Watchdog
 
+// Universal Control can fail in two ways, and both are watched:
+//  - proximity: the other Mac drops off the "Nearby" list (PROX log), and
+//  - session:   the connection to it ends while it's still nearby (CONN log, e.g.
+//               "Disconnected (connectionControllerPeerCoordinatorDeactivated)").
+// The other Mac counts as working only while it is nearby AND the session is connected.
 final class Watchdog {
     var onChange: () -> Void = {}
     private(set) var peerNearby = true
+    private(set) var sessionUp = true
+    private(set) var lastProblem = ""
+    private var lastSessionProblem: String?
     private(set) var drops = 0
     private(set) var restarts = 0
+    var healthy: Bool { peerNearby && sessionUp }
     var autoRestart: Bool {
         get { defaults.bool(forKey: "autoRestart") }
-        set { defaults.set(newValue, forKey: "autoRestart"); say("Auto-restart on drop: \(newValue ? "on" : "off")") }
+        set {
+            defaults.set(newValue, forKey: "autoRestart")
+            say("Auto-restart on drop: \(newValue ? "on" : "off")")
+            if newValue && !healthy { scheduleRecovery(after: graceSeconds) }
+        }
     }
     private(set) var peerID: String? = pinnedPeer ?? defaults.string(forKey: "lastPeer")
     private var dropTime: Date?
+    private var outage = 0                  // increments with every new outage
+    private var retryDelay = 30.0           // backoff between automatic restarts in one outage
+    private var catchingUp = false          // replaying recent history at startup: track state only
     private let stream = Process()
 
+    // Read the last few minutes of the log first, so an outage that began before launch
+    // (or before a restart of this app) is noticed straight away.
     func start() {
+        DispatchQueue.global().async {
+            let history = Process()
+            history.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+            history.arguments = ["show", "--last", "10m", "--style", "compact", "--predicate",
+                                 "process == \"UniversalControl\" AND category IN {\"PROX\", \"CONN\"}"]
+            let pipe = Pipe()
+            history.standardOutput = pipe
+            try? history.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            history.waitUntilExit()
+            let lines = String(data: data, encoding: .utf8)?.split(separator: "\n").map(String.init) ?? []
+            DispatchQueue.main.async {
+                self.catchingUp = true
+                lines.forEach(self.handle)
+                self.catchingUp = false
+                if !self.healthy, let peerID = self.peerID {
+                    self.drops += 1
+                    self.outage += 1
+                    self.dropTime = Date()
+                    self.retryDelay = 30
+                    say("⚠️  \(peerID) already lost at startup: \(self.lastProblem) (drop #\(self.drops))")
+                    if self.autoRestart { self.scheduleRecovery(after: graceSeconds) }
+                }
+                self.onChange()
+                self.startStream()
+            }
+        }
+    }
+
+    private func startStream() {
         stream.executableURL = URL(fileURLWithPath: "/usr/bin/log")
         stream.arguments = ["stream", "--style", "compact", "--predicate",
                             "process == \"UniversalControl\" AND category IN {\"PROX\", \"CONN\"}"]
@@ -105,52 +162,129 @@ final class Watchdog {
 
     func resetCount() { drops = 0; restarts = 0; say("Drop count reset"); onChange() }
 
+    // Universal Control runs as the launchd agent "com.apple.ensemble" with EnableTransactions,
+    // so a plain `killall` (SIGTERM) runs its exit handler but the process doesn't quit.
+    // Ask launchd to restart the job instead; fall back to a forced kill, which launchd
+    // relaunches on demand. The log records whether a new process actually started.
     func restartUniversalControl(reason: String) {
         restarts += 1
         say("🔁 Restarting Universal Control (\(reason), restart #\(restarts))")
-        let kill = Process()
-        kill.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-        kill.arguments = ["UniversalControl"]  // macOS relaunches it automatically
-        try? kill.run()
+        if replayMode { onChange(); return }
+        let before = Self.universalControlPID()
+        let job = "gui/\(getuid())/com.apple.ensemble"
+        if Self.run("/bin/launchctl", ["kickstart", "-k", job]) != 0 {
+            say("   launchctl kickstart failed; forcing Universal Control to quit")
+            _ = Self.run("/usr/bin/killall", ["-KILL", "UniversalControl"])
+            _ = Self.run("/bin/launchctl", ["kickstart", job])
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            let after = Self.universalControlPID()
+            if let after, after != before {
+                say("   Universal Control restarted (pid \(before.map(String.init) ?? "?") → \(after))")
+            } else {
+                say("   ⚠️  Universal Control did not restart (pid \(after.map(String.init) ?? "none"))")
+            }
+        }
         onChange()
     }
 
-    private func handle(_ line: String) {
-        // "…[com.apple.universalcontrol:CONN] IDS 1A2B3C4D: Connected" → that's our peer.
-        if line.contains("universalcontrol:CONN]"), line.hasSuffix(": Connected"),
-           let ids = line.range(of: "IDS ") {
-            let id = String(line[ids.upperBound...].prefix(8))
-            if pinnedPeer == nil, id != peerID, id.allSatisfy(\.isHexDigit) {
+    @discardableResult
+    static func run(_ path: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit(); return p.terminationStatus } catch { return -1 }
+    }
+
+    static func universalControlPID() -> Int32? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-x", "UniversalControl"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        guard (try? p.run()) != nil else { return nil }
+        p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return out.split(separator: "\n").first.flatMap { Int32($0) }
+    }
+
+    func handle(_ line: String) {
+        if line.contains("universalcontrol:CONN]") {
+            handleConnection(line)
+        } else if let range = line.range(of: "Nearby: [") {
+            guard let peerID else { return }
+            let nearby = line[range.upperBound...].prefix { $0 != "]" }.contains(peerID)
+            // Back on the Nearby list but still no session: keep the session problem as the reason.
+            let problem = nearby ? (sessionUp ? "" : (lastSessionProblem ?? "no session")) : "not nearby"
+            setState(nearby: nearby, session: sessionUp, problem: problem)
+        }
+    }
+
+    // "…[com.apple.universalcontrol:CONN] IDS 1A2B3C4D: Connected"
+    // "…[com.apple.universalcontrol:CONN] IDS 1A2B3C4D: Disconnected (connectionControllerPeerCoordinatorDeactivated)"
+    private func handleConnection(_ line: String) {
+        guard let ids = line.range(of: "IDS ") else { return }
+        let id = String(line[ids.upperBound...].prefix(8))
+        guard id.count == 8, id.allSatisfy(\.isHexDigit) else { return }
+        let rest = line[ids.upperBound...].dropFirst(8)
+
+        if rest.hasPrefix(": Connected"), line.hasSuffix(": Connected") {
+            if pinnedPeer == nil, id != peerID {
                 peerID = id
                 peerNearby = true
                 defaults.set(id, forKey: "lastPeer")
                 say("Other Mac detected: \(id)")
-                onChange()
             }
-            return
+            if id == peerID { setState(nearby: peerNearby, session: true, problem: "") }
+        } else if rest.hasPrefix(": Disconnected"), id == peerID {
+            let reason = rest.range(of: "(").map { String(rest[$0.upperBound...].prefix { $0 != ")" }) } ?? "unknown"
+            let short = reason.replacingOccurrences(of: "connectionController", with: "")
+            lastSessionProblem = "session ended (\(short))"
+            setState(nearby: peerNearby, session: false, problem: lastSessionProblem!)
         }
-        guard let peerID, let range = line.range(of: "Nearby: [") else { return }
-        let nearby = line[range.upperBound...].prefix { $0 != "]" }.contains(peerID)
+    }
 
-        if nearby && !peerNearby {
+    private func setState(nearby: Bool, session: Bool, problem: String) {
+        let wasHealthy = healthy
+        peerNearby = nearby
+        sessionUp = session
+        if catchingUp { if !healthy, !problem.isEmpty { lastProblem = problem }; return }
+        guard let peerID else { onChange(); return }
+
+        if wasHealthy && !healthy {
+            drops += 1
+            outage += 1
+            dropTime = Date()
+            retryDelay = 30
+            lastProblem = problem
+            say("⚠️  \(peerID) lost: \(problem) (drop #\(drops))")
+            if autoRestart { scheduleRecovery(after: graceSeconds) }
+        } else if !wasHealthy && healthy {
             let gap = dropTime.map { String(format: "%.1fs", Date().timeIntervalSince($0)) } ?? "?"
             say("✅ \(peerID) back after \(gap)  (drops: \(drops), restarts: \(restarts))")
             dropTime = nil
-        } else if !nearby && peerNearby {
-            drops += 1
-            dropTime = Date()
-            say("⚠️  \(peerID) dropped off the Nearby list (drop #\(drops))")
-            if autoRestart {
-                let thisDrop = drops
-                DispatchQueue.main.asyncAfter(deadline: .now() + graceSeconds) {
-                    if !self.peerNearby && self.drops == thisDrop {
-                        self.restartUniversalControl(reason: "peer missing \(Int(graceSeconds))s")
-                    }
-                }
-            }
+            lastProblem = ""
+        } else if !healthy, !problem.isEmpty, problem != lastProblem {
+            lastProblem = problem
+            say("   still lost: \(problem)")
         }
-        peerNearby = nearby
         onChange()
+    }
+
+    // Restart Universal Control while the outage lasts: after the grace period, then
+    // backing off (30 s, 60 s, 120 s … up to 5 min) so an asleep or absent Mac isn't
+    // hammered with restarts.
+    private func scheduleRecovery(after delay: Double) {
+        let thisOutage = outage
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard self.autoRestart, !self.healthy, self.outage == thisOutage else { return }
+            self.restartUniversalControl(reason: self.lastProblem.isEmpty ? "auto" : self.lastProblem)
+            let next = self.retryDelay
+            self.retryDelay = min(self.retryDelay * 2, 300)
+            self.scheduleRecovery(after: next)
+        }
     }
 }
 
@@ -196,7 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        menu.addItem(label(watchdog.peerNearby ? "Other Mac nearby" : "Other Mac missing"))
+        menu.addItem(label(watchdog.healthy ? "Other Mac connected" : "Other Mac lost: \(watchdog.lastProblem)"))
         menu.addItem(label("Drops: \(watchdog.drops)   Restarts: \(watchdog.restarts)"))
         menu.addItem(.separator())
         menu.addItem(item("Open Log", #selector(openLog)))
@@ -278,13 +412,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // Antenna symbol: normal (follows the menu bar's colour) while the peer is nearby,
-    // orange while it's missing. The drop count sits next to it once there is one.
+    // Antenna symbol: normal (follows the menu bar's colour) while the other Mac is
+    // connected, orange while it's lost. The drop count sits next to it once there is one.
     private func refreshIcon() {
         guard let button = statusItem?.button else { return }
         let symbol = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right",
                              accessibilityDescription: "UC Keepalive")
-        if watchdog.peerNearby {
+        if watchdog.healthy {
             symbol?.isTemplate = true
             button.image = symbol
         } else {
@@ -295,8 +429,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         button.imagePosition = .imageLeading
         button.title = watchdog.drops > 0 ? " \(watchdog.drops)" : ""
-        button.toolTip = watchdog.peerNearby ? "Other Mac nearby" : "Other Mac missing"
+        button.toolTip = watchdog.healthy ? "Other Mac connected" : "Other Mac lost: \(watchdog.lastProblem)"
     }
+}
+
+// --replay <file>: run the detection over a saved log and print what it would do.
+if let i = CommandLine.arguments.firstIndex(of: "--replay"), i + 1 < CommandLine.arguments.count,
+   let text = try? String(contentsOfFile: CommandLine.arguments[i + 1], encoding: .utf8) {
+    replayMode = true
+    let watchdog = Watchdog()
+    for line in text.split(separator: "\n") {
+        let stamp = line.split(separator: " ").dropFirst().first.map { String($0.prefix(8)) } ?? ""
+        let before = (watchdog.healthy, watchdog.drops)
+        watchdog.handle(String(line))
+        if before != (watchdog.healthy, watchdog.drops) {
+            print("\(stamp)  → \(watchdog.healthy ? "connected" : "LOST: \(watchdog.lastProblem)")")
+        }
+    }
+    print("Drops detected: \(watchdog.drops)")
+    exit(0)
 }
 
 let app = NSApplication.shared
