@@ -103,10 +103,11 @@ You can't send Apple's private proximity adverts yourself, and macOS doesn't let
 2. **Watches Universal Control's own log** (`log stream` on `UniversalControl`, categories `PROX`, `CONN` and `PEER`). It learns the other Mac's Universal Control ID from the first connection. It then counts the other Mac as working only while it is on the *Nearby* list **and** the session is connected, so it catches both kinds of failure the moment they start, with the reason (`not nearby`, or `session ended (PeerCoordinatorDeactivated)` and so on), and records how long each outage lasted. At launch it reads the last ten minutes of the log, so an outage that was already under way is noticed too.
 3. **Tells a broken Wi-Fi link apart.** If, during an outage, the other Mac is still nearby but its connect requests get no answer (`Response Failed` in the `PEER` log), the reason shown is `Wi-Fi link failed`. Edge-of-screen handshakes that didn't complete (`agentExitedHotZone`, `…RejectedMagicGlue`) are ignored, so they don't show up as drops.
 4. **Optional automatic recovery.** With **Auto-restart on Drop** turned on, it restarts Universal Control 3 seconds after an outage starts, then again after 30 s, 60 s, 2 min and so on (at most every 5 minutes) while the outage lasts. This only helps when the Mac running it is the stuck side, which is why it's **off by default**. Separately, with **Auto-restart Wi-Fi on Link Failure** turned on, it turns Wi-Fi off and on again when it sees a `Wi-Fi link failed` outage (at most 3 times per outage, at least 2 minutes apart). That briefly drops this Mac's network connection, so it's also **off by default**.
+5. **Keeps itself up to date.** Once a day it asks GitHub for the latest release. A newer version is downloaded, checked to be signed by the same developer and notarized by Apple, then installed in place of the running copy, which relaunches. Turn off **Install Updates Automatically** to only be told about new versions.
 
 > **Restarting Universal Control properly.** It runs as the launchd agent `com.apple.ensemble` with `EnableTransactions`, so a plain `killall UniversalControl` (SIGTERM) runs its exit handler but the process **doesn't quit**. UC Keepalive asks launchd to restart it and, since launchd doesn't allow that for Apple's system jobs, falls back to `SIGKILL`, after which launchd relaunches it on demand. The log records the old and new process IDs, so you can see that the restart really happened.
 
-It needs no special privileges: no root, no helper tools, no network access. Only Bluetooth permission. (Restarting Wi-Fi uses `networksetup`, which works without a password for an admin user.)
+It needs no special privileges: no root, no helper tools. Only Bluetooth permission. Its only network access is the daily update check to `api.github.com` and the download from GitHub. (Restarting Wi-Fi uses `networksetup`, which works without a password for an admin user.)
 
 ## Install
 
@@ -138,6 +139,8 @@ Click it for:
 | **Auto-restart Wi-Fi on Link Failure** | Does that automatically when the Wi-Fi link to the other Mac fails (off by default) |
 | **Open at Login** | Starts UC Keepalive automatically after every restart (on by default) |
 | **Reset Drop Count** | Zeroes the counters |
+| **Check for Updates** | Checks GitHub now, and installs a newer version if there is one |
+| **Install Updates Automatically** | Installs new versions found by the daily check (on by default) |
 | **About UC Keepalive** | Version and credits |
 | **Quit UC Keepalive** | Stops it |
 
@@ -216,6 +219,7 @@ It prints every outage it would have reported, with its start time and reason.
 
 - This is a workaround, not a fix. The real fix has to come from Apple.
 - Continuous Bluetooth scanning keeps the radio busy. On a Mac plugged into power that costs nothing noticeable; on battery, expect a little extra drain.
+- Automatic updates replace the app where it is, so the folder it's in has to be writable by you (`~/Applications` always is; `/Applications` is for admin users). Copies you build yourself are ad-hoc signed, so they never match a release and are never updated automatically.
 - It relies on Universal Control's log messages, which Apple may change in any macOS update. If drops stop being logged after an update, the log parsing needs adjusting. The Bluetooth scan part keeps working regardless.
 
 ## About

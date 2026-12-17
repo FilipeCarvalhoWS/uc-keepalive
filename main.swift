@@ -20,6 +20,7 @@
 
 import AppKit
 import CoreBluetooth
+import Security
 import ServiceManagement
 
 // MARK: - Settings & logging
@@ -374,22 +375,161 @@ final class Watchdog {
     }
 }
 
+// MARK: - Updates
+
+// Checks the GitHub releases once a day. A newer release is downloaded, checked to be
+// signed by the same developer as this copy (its designated requirement) and notarized,
+// then swapped in place of this app, which relaunches. Copies built from source are
+// ad-hoc signed, so a release never matches them and they're left alone.
+final class Updater {
+    static let repo = "FilipeCarvalhoWS/uc-keepalive"
+    var onChange: () -> Void = {}
+    private(set) var status = ""            // shown in the menu, e.g. "Update 1.3 available"
+    private(set) var busy = false
+    private var timer: Timer?
+    let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+
+    var autoInstall: Bool {
+        get { defaults.object(forKey: "autoUpdate") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "autoUpdate"); say("Install updates automatically: \(newValue ? "on" : "off")") }
+    }
+
+    func start() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { self.check(manual: false) }
+        timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { _ in self.check(manual: false) }
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let parts = { (s: String) in s.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            .split(separator: ".").map { Int($0) ?? 0 } }
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    func check(manual: Bool) {
+        guard !busy else { return }
+        busy = true
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest")!)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("UC-Keepalive/\(current)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { data, _, error in
+            DispatchQueue.main.async { self.handleRelease(data: data, error: error, manual: manual) }
+        }.resume()
+    }
+
+    private func handleRelease(data: Data?, error: Error?, manual: Bool) {
+        guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = json["tag_name"] as? String else {
+            finish(manual ? "Couldn't check for updates" : "", log: "Update check failed: \(error?.localizedDescription ?? "unexpected reply")")
+            return
+        }
+        let version = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+        guard Self.isNewer(version, than: current) else {
+            finish(manual ? "Up to date (\(current))" : "", log: manual ? "Up to date (\(current))" : nil)
+            return
+        }
+        let assets = json["assets"] as? [[String: Any]] ?? []
+        guard let zip = assets.first(where: { ($0["name"] as? String)?.hasSuffix(".zip") == true }),
+              let urlString = zip["browser_download_url"] as? String, let url = URL(string: urlString) else {
+            finish("Update \(version) available", log: "Update \(version) has no zip to download")
+            return
+        }
+        guard autoInstall || manual else {
+            finish("Update \(version) available", log: "Update \(version) available (automatic install off)")
+            return
+        }
+        say("⬇️  Downloading update \(version)")
+        status = "Downloading \(version)…"; onChange()
+        URLSession.shared.downloadTask(with: url) { file, _, error in
+            guard let file else {
+                DispatchQueue.main.async { self.finish("Update \(version) available", log: "Download failed: \(error?.localizedDescription ?? "?")") }
+                return
+            }
+            // The temporary file is deleted when this handler returns, so move it first.
+            let work = FileManager.default.temporaryDirectory.appendingPathComponent("uc-keepalive-update-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let zipURL = work.appendingPathComponent("update.zip")
+            try? FileManager.default.moveItem(at: file, to: zipURL)
+            DispatchQueue.global().async { self.install(zip: zipURL, in: work, version: version) }
+        }.resume()
+    }
+
+    // Runs off the main thread.
+    private func install(zip: URL, in work: URL, version: String) {
+        func fail(_ why: String) {
+            try? FileManager.default.removeItem(at: work)
+            DispatchQueue.main.async { self.finish("Update \(version) available", log: "⚠️  Update \(version) not installed: \(why)") }
+        }
+        guard Watchdog.run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path]) == 0,
+              let newApp = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil))?
+                .first(where: { $0.pathExtension == "app" }) else { return fail("couldn't unzip it") }
+
+        // Same developer as this copy, and notarized by Apple.
+        guard Self.signedLikeMe(newApp) else { return fail("its signature doesn't match this app") }
+        guard Watchdog.run("/usr/sbin/spctl", ["--assess", "--type", "execute", newApp.path]) == 0 else {
+            return fail("it isn't notarized")
+        }
+
+        let target = URL(fileURLWithPath: Bundle.main.bundlePath)
+        let old = work.appendingPathComponent("previous.app")
+        do {
+            try FileManager.default.moveItem(at: target, to: old)
+            do { try FileManager.default.moveItem(at: newApp, to: target) }
+            catch { try? FileManager.default.moveItem(at: old, to: target); throw error }
+        } catch {
+            return fail("couldn't replace \(target.path) (\(error.localizedDescription))")
+        }
+        say("✅ Installed update \(version), relaunching")
+        // Relaunch once this process has quit.
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relaunch.arguments = ["-c", "sleep 2; /usr/bin/open \"$0\"; rm -rf \"$1\"", target.path, work.path]
+        try? relaunch.run()
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+
+    static func signedLikeMe(_ app: URL) -> Bool {
+        var me: SecCode?, requirement: SecRequirement?, other: SecStaticCode?
+        guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
+              SecCodeCopyDesignatedRequirement(me as! SecStaticCode, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecStaticCodeCreateWithPath(app as CFURL, [], &other) == errSecSuccess, let other else { return false }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+        return SecStaticCodeCheckValidity(other, flags, requirement) == errSecSuccess
+    }
+
+    private func finish(_ newStatus: String, log: String?) {
+        busy = false
+        status = newStatus
+        if let log { say(log) }
+        onChange()
+    }
+}
+
 // MARK: - Menu bar app
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let scanner = Scanner()
     let watchdog = Watchdog()
+    let updater = Updater()
     var statusItem: NSStatusItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         say("UC Keepalive started")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
+        menu.autoenablesItems = false   // items set their own isEnabled
         menu.delegate = self            // rebuilt each time it opens, so counts are current
         statusItem.menu = menu
         watchdog.onChange = { [weak self] in self?.refreshIcon() }
         scanner.start()
         watchdog.start()
+        updater.onChange = { [weak self] in self?.refreshIcon() }
+        updater.start()
         refreshIcon()
         // First launch: turn on Open at Login once. After that the menu toggle decides.
         if !defaults.bool(forKey: "loginItemConfigured") {
@@ -433,6 +573,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(login)
         menu.addItem(item("Reset Drop Count", #selector(resetCount)))
         menu.addItem(.separator())
+        if !updater.status.isEmpty { menu.addItem(label(updater.status)) }
+        let check = item(updater.busy ? "Checking for Updates…" : "Check for Updates", #selector(checkForUpdates))
+        check.isEnabled = !updater.busy
+        menu.addItem(check)
+        let autoUpdate = item("Install Updates Automatically", #selector(toggleAutoUpdate))
+        autoUpdate.state = updater.autoInstall ? .on : .off
+        menu.addItem(autoUpdate)
         menu.addItem(item("About UC Keepalive", #selector(showAbout)))
         menu.addItem(item("Quit UC Keepalive", #selector(quit), key: "q"))
     }
@@ -456,6 +603,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleAutoRestartWiFi() { watchdog.autoRestartWiFi.toggle() }
     @objc func resetCount() { watchdog.resetCount() }
     @objc func toggleOpenAtLogin() { setOpenAtLogin(!opensAtLogin) }
+    @objc func checkForUpdates() { updater.check(manual: true) }
+    @objc func toggleAutoUpdate() { updater.autoInstall.toggle() }
     @objc func quit() { NSApp.terminate(nil) }
 
     // Standard macOS About window, with credits.
