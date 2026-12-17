@@ -82,17 +82,31 @@ Mac Studio                                         MacBook
 
 So each Mac runs its own proximity check on the other, and **either one giving up ends the session for both**. `PeerCoordinatorDeactivated` on one Mac is the delayed echo of the other Mac's proximity check failing.
 
+### Or the Wi-Fi link breaks instead
+
+The other half can fail too. Once, both Macs kept each other on their *Nearby* lists the whole time, yet the session ended and stayed down for 15 minutes. The MacBook's peer-to-peer connection to the Mac Studio had simply stopped answering, and its repeated connect requests timed out:
+
+```
+10:06:12  CONN  Disconnected (…PeerCoordinatorDeactivated)     ← no change to either Nearby list
+10:06:34  PEER  P2P STUDIO/4464: Response Failed: RPErrorDomain (-71143)
+10:07:05  PEER  P2P STUDIO/44D2: Response Failed: RPErrorDomain (-6722)
+10:21:47  CONN  Connected
+```
+
+Restarting Universal Control didn't help, because the link was the problem, not the process. The likely cause: the MacBook was on **2.4 GHz** Wi-Fi (channel 11) while the Mac Studio was on **5 GHz** (channel 36). The peer-to-peer link has to hop between both channels, and on 2.4 GHz it also shares airtime and the antenna with the Bluetooth keyboard, mouse and trackpad. If you can, keep both Macs on the same 5 GHz network. If you can't, turning Wi-Fi off and on again rebuilds the link, and UC Keepalive can do that for you.
+
 ## What UC Keepalive does
 
 You can't send Apple's private proximity adverts yourself, and macOS doesn't let third-party apps create them. So UC Keepalive works on the **receiving** side. Since either Mac can be the one that stops hearing the other, **run it on both Macs**:
 
 1. **Keeps Bluetooth listening all the time.** It runs a continuous BLE scan with duplicate reporting on (`CBCentralManager` with `AllowDuplicates`). As long as any app asks for that, the radio stays in high-duty scanning, so the other Mac's "still here" adverts are much more likely to arrive before the 120-second deadline. The scan results themselves are ignored.
-2. **Watches Universal Control's own log** (`log stream` on `UniversalControl`, categories `PROX` and `CONN`). It learns the other Mac's Universal Control ID from the first connection. It then counts the other Mac as working only while it is on the *Nearby* list **and** the session is connected, so it catches both kinds of failure the moment they start, with the reason (`not nearby`, or `session ended (PeerCoordinatorDeactivated)` and so on), and records how long each outage lasted. At launch it reads the last ten minutes of the log, so an outage that was already under way is noticed too.
-3. **Optional automatic recovery.** With **Auto-restart on Drop** turned on, it restarts Universal Control 3 seconds after an outage starts, then again after 30 s, 60 s, 2 min and so on (at most every 5 minutes) while the outage lasts. This only helps when the Mac running it is the stuck side, which is why it's **off by default**.
+2. **Watches Universal Control's own log** (`log stream` on `UniversalControl`, categories `PROX`, `CONN` and `PEER`). It learns the other Mac's Universal Control ID from the first connection. It then counts the other Mac as working only while it is on the *Nearby* list **and** the session is connected, so it catches both kinds of failure the moment they start, with the reason (`not nearby`, or `session ended (PeerCoordinatorDeactivated)` and so on), and records how long each outage lasted. At launch it reads the last ten minutes of the log, so an outage that was already under way is noticed too.
+3. **Tells a broken Wi-Fi link apart.** If, during an outage, the other Mac is still nearby but its connect requests get no answer (`Response Failed` in the `PEER` log), the reason shown is `Wi-Fi link failed`. Edge-of-screen handshakes that didn't complete (`agentExitedHotZone`, `…RejectedMagicGlue`) are ignored, so they don't show up as drops.
+4. **Optional automatic recovery.** With **Auto-restart on Drop** turned on, it restarts Universal Control 3 seconds after an outage starts, then again after 30 s, 60 s, 2 min and so on (at most every 5 minutes) while the outage lasts. This only helps when the Mac running it is the stuck side, which is why it's **off by default**. Separately, with **Auto-restart Wi-Fi on Link Failure** turned on, it turns Wi-Fi off and on again when it sees a `Wi-Fi link failed` outage (at most 3 times per outage, at least 2 minutes apart). That briefly drops this Mac's network connection, so it's also **off by default**.
 
 > **Restarting Universal Control properly.** It runs as the launchd agent `com.apple.ensemble` with `EnableTransactions`, so a plain `killall UniversalControl` (SIGTERM) runs its exit handler but the process **doesn't quit**. UC Keepalive asks launchd to restart it and, since launchd doesn't allow that for Apple's system jobs, falls back to `SIGKILL`, after which launchd relaunches it on demand. The log records the old and new process IDs, so you can see that the restart really happened.
 
-It needs no special privileges: no root, no helper tools, no network access. Only Bluetooth permission.
+It needs no special privileges: no root, no helper tools, no network access. Only Bluetooth permission. (Restarting Wi-Fi uses `networksetup`, which works without a password for an admin user.)
 
 ## Install
 
@@ -116,10 +130,12 @@ Click it for:
 
 | Item | What it does |
 |---|---|
-| Status / Drops / Restarts | Live state, the reason for an outage, and counters |
+| Status / Drops / Restarts / Wi-Fi restarts | Live state, the reason for an outage, and counters |
 | **Open Log** | Opens `~/Library/Logs/uc-keepalive.log` in Console |
 | **Restart Universal Control Now** | Really restarts the `UniversalControl` process once |
 | **Auto-restart on Drop** | Restarts Universal Control automatically during an outage, backing off up to every 5 min (off by default) |
+| **Restart Wi-Fi Now** | Turns Wi-Fi off and on again, rebuilding the peer-to-peer link |
+| **Auto-restart Wi-Fi on Link Failure** | Does that automatically when the Wi-Fi link to the other Mac fails (off by default) |
 | **Open at Login** | Starts UC Keepalive automatically after every restart (on by default) |
 | **Reset Drop Count** | Zeroes the counters |
 | **About UC Keepalive** | Version and credits |
@@ -136,6 +152,11 @@ Example log:
 [2026-11-27 10:43:34] ✅ 1A2B3C4D back after 2.6s  (drops: 1, restarts: 0)
 [2026-12-07 15:39:52] ⚠️  1A2B3C4D lost: session ended (PeerCoordinatorDeactivated) (drop #2)
 [2026-12-07 15:45:54] ✅ 1A2B3C4D back after 362.0s  (drops: 2, restarts: 0)
+[2026-12-17 10:06:12] ⚠️  1A2B3C4D lost: session ended (PeerCoordinatorDeactivated) (drop #3)
+[2026-12-17 10:06:34]    still lost: Wi-Fi link failed (the other Mac stopped answering)
+[2026-12-17 10:06:34] 📶 Restarting Wi-Fi (link failure, Wi-Fi restart #1)
+[2026-12-17 10:06:37]    Wi-Fi on en0 turned off and on again
+[2026-12-17 10:07:01] ✅ 1A2B3C4D back after 49.0s  (drops: 3, restarts: 0, Wi-Fi restarts: 1)
 ```
 
 ### Advanced: pin the other Mac
@@ -157,10 +178,10 @@ defaults delete local.uc-keepalive peer
 Run this on **each** Mac and compare. If one Mac's *Nearby* list keeps losing the other Mac (often about every 120 seconds), or sessions end with `PeerCoordinatorDeactivated`, you have this problem:
 
 ```bash
-/usr/bin/log show --last 1h --style compact --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN"}' | grep -E "Nearby|IDS [0-9A-F]{8}: (Connected|Disconnected)"
+/usr/bin/log show --last 1h --style compact --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN","PEER"}' | grep -E "Nearby|IDS [0-9A-F]{8}: (Connected|Disconnected)|Response Failed"
 ```
 
-The Mac whose *Nearby* list drops the other one is the side that stopped hearing it.
+The Mac whose *Nearby* list drops the other one is the side that stopped hearing it. If neither list changes but you see `Response Failed`, the Wi-Fi link broke. Check which band each Mac is on with `system_profiler SPAirPortDataType | grep -m1 "Channel:"`.
 
 > In zsh, plain `log` is a shell built-in, so type the full `/usr/bin/log`.
 
@@ -185,7 +206,7 @@ The whole app is a single file, [`main.swift`](main.swift).
 To check the detection against a real log without restarting anything, save a log and replay it:
 
 ```bash
-/usr/bin/log show --last 10h --style compact --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN"}' > uc.log
+/usr/bin/log show --last 10h --style compact --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN","PEER"}' > uc.log
 "build/UC Keepalive.app/Contents/MacOS/uc-keepalive" --replay uc.log
 ```
 

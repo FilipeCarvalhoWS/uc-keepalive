@@ -5,15 +5,18 @@
 //  2. Watches Universal Control's log and records every time the other Mac is lost:
 //     it drops off the "Nearby" list, or the session ends while it's still nearby.
 //     Optionally restarts Universal Control until it's back.
+//  3. Notices when the peer-to-peer Wi-Fi link to the other Mac stops answering while it's
+//     still nearby (the input link failed, not the proximity check), and can restart
+//     Wi-Fi to rebuild that link.
 //
 // Test the detection against a saved log (nothing is restarted):
 //   /usr/bin/log show --last 10h --style compact \
-//     --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN"}' > uc.log
+//     --predicate 'process == "UniversalControl" AND category IN {"PROX","CONN","PEER"}' > uc.log
 //   "UC Keepalive.app/Contents/MacOS/uc-keepalive" --replay uc.log
 //
 // Lives in the menu bar. The antenna turns orange while the other Mac is lost, and the
-// drop count shows next to it. Click it for Open Log, Restart Universal
-// Control Now, Auto-restart on Drop, Open at Login, Reset Drop Count, About and Quit.
+// drop count shows next to it. Click it for Open Log, Restart Universal Control Now,
+// Restart Wi-Fi Now, the automatic options, Open at Login, Reset Drop Count, About and Quit.
 
 import AppKit
 import CoreBluetooth
@@ -26,6 +29,8 @@ let defaults = UserDefaults.standard
 // first Universal Control connection; pin one with: defaults write local.uc-keepalive peer XXXXXXXX
 let pinnedPeer = defaults.string(forKey: "peer")
 let graceSeconds = 3.0
+let ucPredicate = "process == \"UniversalControl\" AND category IN {\"PROX\", \"CONN\", \"PEER\"}"
+let linkFailedProblem = "Wi-Fi link failed (the other Mac stopped answering)"
 let logURL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Logs/uc-keepalive.log")
 
@@ -82,6 +87,9 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
 //  - session:   the connection to it ends while it's still nearby (CONN log, e.g.
 //               "Disconnected (connectionControllerPeerCoordinatorDeactivated)").
 // The other Mac counts as working only while it is nearby AND the session is connected.
+// During an outage, "Response Failed" on a connect request (PEER log) while the other Mac
+// is still nearby means the peer-to-peer Wi-Fi link is what broke. Restarting Universal
+// Control doesn't fix that; restarting Wi-Fi rebuilds the link.
 final class Watchdog {
     var onChange: () -> Void = {}
     private(set) var peerNearby = true
@@ -90,6 +98,9 @@ final class Watchdog {
     private var lastSessionProblem: String?
     private(set) var drops = 0
     private(set) var restarts = 0
+    private(set) var wifiRestarts = 0
+    private var lastWiFiRestart: Date?
+    private var wifiRestartsThisOutage = 0
     var healthy: Bool { peerNearby && sessionUp }
     var autoRestart: Bool {
         get { defaults.bool(forKey: "autoRestart") }
@@ -97,6 +108,14 @@ final class Watchdog {
             defaults.set(newValue, forKey: "autoRestart")
             say("Auto-restart on drop: \(newValue ? "on" : "off")")
             if newValue && !healthy { scheduleRecovery(after: graceSeconds) }
+        }
+    }
+    var autoRestartWiFi: Bool {
+        get { defaults.bool(forKey: "autoRestartWiFi") }
+        set {
+            defaults.set(newValue, forKey: "autoRestartWiFi")
+            say("Auto-restart Wi-Fi on link failure: \(newValue ? "on" : "off")")
+            if newValue && !healthy && lastProblem == linkFailedProblem { maybeRestartWiFi() }
         }
     }
     private(set) var peerID: String? = pinnedPeer ?? defaults.string(forKey: "lastPeer")
@@ -112,8 +131,7 @@ final class Watchdog {
         DispatchQueue.global().async {
             let history = Process()
             history.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-            history.arguments = ["show", "--last", "10m", "--style", "compact", "--predicate",
-                                 "process == \"UniversalControl\" AND category IN {\"PROX\", \"CONN\"}"]
+            history.arguments = ["show", "--last", "10m", "--style", "compact", "--predicate", ucPredicate]
             let pipe = Pipe()
             history.standardOutput = pipe
             try? history.run()
@@ -129,8 +147,10 @@ final class Watchdog {
                     self.outage += 1
                     self.dropTime = Date()
                     self.retryDelay = 30
+                    self.wifiRestartsThisOutage = 0
                     say("⚠️  \(peerID) already lost at startup: \(self.lastProblem) (drop #\(self.drops))")
                     if self.autoRestart { self.scheduleRecovery(after: graceSeconds) }
+                    if self.lastProblem == linkFailedProblem { self.maybeRestartWiFi() }
                 }
                 self.onChange()
                 self.startStream()
@@ -140,8 +160,7 @@ final class Watchdog {
 
     private func startStream() {
         stream.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        stream.arguments = ["stream", "--style", "compact", "--predicate",
-                            "process == \"UniversalControl\" AND category IN {\"PROX\", \"CONN\"}"]
+        stream.arguments = ["stream", "--style", "compact", "--predicate", ucPredicate]
         let pipe = Pipe()
         stream.standardOutput = pipe
         var buffer = ""
@@ -155,12 +174,12 @@ final class Watchdog {
             }
         }
         do { try stream.run() } catch { say("Could not start log stream: \(error)") }
-        say("Watching \(peerID ?? "for the first Universal Control connection") (auto-restart \(autoRestart ? "on" : "off"))")
+        say("Watching \(peerID ?? "for the first Universal Control connection") (auto-restart \(autoRestart ? "on" : "off"), Wi-Fi auto-restart \(autoRestartWiFi ? "on" : "off"))")
     }
 
     func stop() { if stream.isRunning { stream.terminate() } }
 
-    func resetCount() { drops = 0; restarts = 0; say("Drop count reset"); onChange() }
+    func resetCount() { drops = 0; restarts = 0; wifiRestarts = 0; say("Drop count reset"); onChange() }
 
     // Universal Control runs as the launchd agent "com.apple.ensemble" with EnableTransactions,
     // so a plain `killall` (SIGTERM) runs its exit handler but the process doesn't quit.
@@ -188,6 +207,53 @@ final class Watchdog {
         onChange()
     }
 
+    // Turns Wi-Fi off and on again, which rebuilds the peer-to-peer (AWDL) link Universal
+    // Control sends input over. No root needed for an admin user. Runs off the main thread.
+    func restartWiFi(reason: String) {
+        wifiRestarts += 1
+        wifiRestartsThisOutage += 1
+        lastWiFiRestart = Date()
+        say("📶 Restarting Wi-Fi (\(reason), Wi-Fi restart #\(wifiRestarts))")
+        onChange()
+        if replayMode { return }
+        DispatchQueue.global().async {
+            guard let device = Self.wifiDevice() else {
+                say("   ⚠️  No Wi-Fi interface found"); return
+            }
+            let off = Self.run("/usr/sbin/networksetup", ["-setairportpower", device, "off"])
+            Thread.sleep(forTimeInterval: 3)
+            let on = Self.run("/usr/sbin/networksetup", ["-setairportpower", device, "on"])
+            if off == 0 && on == 0 {
+                say("   Wi-Fi on \(device) turned off and on again")
+            } else {
+                say("   ⚠️  Could not restart Wi-Fi on \(device) (networksetup exit \(off), \(on))")
+            }
+        }
+    }
+
+    // Automatic Wi-Fi restarts: at most 3 per outage, at least 2 minutes apart.
+    private func maybeRestartWiFi() {
+        guard autoRestartWiFi, wifiRestartsThisOutage < 3 else { return }
+        if let last = lastWiFiRestart, Date().timeIntervalSince(last) < 120 { return }
+        restartWiFi(reason: "link failure")
+    }
+
+    // "Hardware Port: Wi-Fi\nDevice: en0" in `networksetup -listallhardwareports`
+    static func wifiDevice() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        p.arguments = ["-listallhardwareports"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        guard (try? p.run()) != nil else { return nil }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        let lines = out.split(separator: "\n")
+        guard let i = lines.firstIndex(where: { $0.contains("Wi-Fi") || $0.contains("AirPort") }),
+              i + 1 < lines.count, lines[i + 1].hasPrefix("Device: ") else { return nil }
+        return String(lines[i + 1].dropFirst("Device: ".count))
+    }
+
     @discardableResult
     static func run(_ path: String, _ args: [String]) -> Int32 {
         let p = Process()
@@ -213,6 +279,8 @@ final class Watchdog {
     func handle(_ line: String) {
         if line.contains("universalcontrol:CONN]") {
             handleConnection(line)
+        } else if line.contains("universalcontrol:PEER]") {
+            handleLinkFailure(line)
         } else if let range = line.range(of: "Nearby: [") {
             guard let peerID else { return }
             let nearby = line[range.upperBound...].prefix { $0 != "]" }.contains(peerID)
@@ -240,10 +308,27 @@ final class Watchdog {
             if id == peerID { setState(nearby: peerNearby, session: true, problem: "") }
         } else if rest.hasPrefix(": Disconnected"), id == peerID {
             let reason = rest.range(of: "(").map { String(rest[$0.upperBound...].prefix { $0 != ")" }) } ?? "unknown"
+            // Cursor-at-the-edge handshakes that didn't complete ("agentExitedHotZone": the
+            // cursor left the screen edge; "…RejectedMagicGlue": a crossing was turned down).
+            // They aren't a lost session, so they neither start an outage nor replace the
+            // reason for one already under way.
+            if reason == "agentExitedHotZone" || reason.hasSuffix("RejectedMagicGlue") { return }
             let short = reason.replacingOccurrences(of: "connectionController", with: "")
             lastSessionProblem = "session ended (\(short))"
             setState(nearby: peerNearby, session: false, problem: lastSessionProblem!)
         }
+    }
+
+    // "…[com.apple.universalcontrol:PEER] P2P 1A2B3C4D/44D2: Response Failed: RPErrorDomain (-6722) …"
+    // A connect request to the other Mac got no answer over peer-to-peer Wi-Fi. Only counts
+    // during an outage and while the other Mac is still nearby: if it dropped off the Nearby
+    // list (asleep, out of range), the proximity check is the problem, not the link.
+    private func handleLinkFailure(_ line: String) {
+        guard let peerID, line.contains("P2P \(peerID)/"), line.contains("Response Failed"),
+              !healthy, peerNearby else { return }
+        lastSessionProblem = linkFailedProblem
+        setState(nearby: peerNearby, session: sessionUp, problem: linkFailedProblem)
+        if !catchingUp { maybeRestartWiFi() }
     }
 
     private func setState(nearby: Bool, session: Bool, problem: String) {
@@ -258,12 +343,13 @@ final class Watchdog {
             outage += 1
             dropTime = Date()
             retryDelay = 30
+            wifiRestartsThisOutage = 0
             lastProblem = problem
             say("⚠️  \(peerID) lost: \(problem) (drop #\(drops))")
             if autoRestart { scheduleRecovery(after: graceSeconds) }
         } else if !wasHealthy && healthy {
             let gap = dropTime.map { String(format: "%.1fs", Date().timeIntervalSince($0)) } ?? "?"
-            say("✅ \(peerID) back after \(gap)  (drops: \(drops), restarts: \(restarts))")
+            say("✅ \(peerID) back after \(gap)  (drops: \(drops), restarts: \(restarts), Wi-Fi restarts: \(wifiRestarts))")
             dropTime = nil
             lastProblem = ""
         } else if !healthy, !problem.isEmpty, problem != lastProblem {
@@ -331,13 +417,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(label(watchdog.healthy ? "Other Mac connected" : "Other Mac lost: \(watchdog.lastProblem)"))
-        menu.addItem(label("Drops: \(watchdog.drops)   Restarts: \(watchdog.restarts)"))
+        menu.addItem(label("Drops: \(watchdog.drops)   Restarts: \(watchdog.restarts)   Wi-Fi restarts: \(watchdog.wifiRestarts)"))
         menu.addItem(.separator())
         menu.addItem(item("Open Log", #selector(openLog)))
         menu.addItem(item("Restart Universal Control Now", #selector(restartNow)))
         let auto = item("Auto-restart on Drop", #selector(toggleAutoRestart))
         auto.state = watchdog.autoRestart ? .on : .off
         menu.addItem(auto)
+        menu.addItem(item("Restart Wi-Fi Now", #selector(restartWiFiNow)))
+        let autoWiFi = item("Auto-restart Wi-Fi on Link Failure", #selector(toggleAutoRestartWiFi))
+        autoWiFi.state = watchdog.autoRestartWiFi ? .on : .off
+        menu.addItem(autoWiFi)
         let login = item("Open at Login", #selector(toggleOpenAtLogin))
         login.state = opensAtLogin ? .on : .off
         menu.addItem(login)
@@ -362,6 +452,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openLog() { NSWorkspace.shared.open(logURL) }   // opens in Console
     @objc func restartNow() { watchdog.restartUniversalControl(reason: "manual") }
     @objc func toggleAutoRestart() { watchdog.autoRestart.toggle() }
+    @objc func restartWiFiNow() { watchdog.restartWiFi(reason: "manual") }
+    @objc func toggleAutoRestartWiFi() { watchdog.autoRestartWiFi.toggle() }
     @objc func resetCount() { watchdog.resetCount() }
     @objc func toggleOpenAtLogin() { setOpenAtLogin(!opensAtLogin) }
     @objc func quit() { NSApp.terminate(nil) }
@@ -440,9 +532,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--replay"), i + 1 < CommandLine
     let watchdog = Watchdog()
     for line in text.split(separator: "\n") {
         let stamp = line.split(separator: " ").dropFirst().first.map { String($0.prefix(8)) } ?? ""
-        let before = (watchdog.healthy, watchdog.drops)
+        let before = (watchdog.healthy, watchdog.drops, watchdog.lastProblem)
         watchdog.handle(String(line))
-        if before != (watchdog.healthy, watchdog.drops) {
+        if before != (watchdog.healthy, watchdog.drops, watchdog.lastProblem) {
             print("\(stamp)  → \(watchdog.healthy ? "connected" : "LOST: \(watchdog.lastProblem)")")
         }
     }
